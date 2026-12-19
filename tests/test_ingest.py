@@ -1,3 +1,10 @@
+import pytest
+
+from app.integrations.llm.base import LLMInvalidResponseError
+from app.integrations.llm.gemini import _to_gemini_schema
+from app.services.extraction import build_request, validate_extraction
+
+
 async def _ingest(client, auth, content, slug="leads-test"):
     return await client.post(f"/ingest/{slug}", json={"content": content}, headers=auth)
 
@@ -43,3 +50,31 @@ async def test_ingest_inactive_workflow(client, auth, make_workflow):
     await make_workflow(is_active=False)
     r = await _ingest(client, auth, "текст")
     assert r.status_code == 409
+
+
+def test_extraction_allows_null_for_all_types():
+    schema = {
+        "name": "string",
+        "budget": "number",
+        "count": "integer",
+        "urgent": "boolean",
+    }
+    data = {"name": None, "budget": None, "count": None, "urgent": None}
+    assert validate_extraction(schema, data) == data
+
+
+def test_extraction_rejects_empty_string_for_number():
+    with pytest.raises(LLMInvalidResponseError):
+        validate_extraction({"budget": "number"}, {"budget": ""})
+
+
+def test_extraction_prompt_and_gemini_schema_request_null():
+    schema = {"name": "string", "budget": "number", "count": "integer", "urgent": "boolean"}
+    req = build_request("Extract lead", schema, "Привет")
+    assert "return null" in req.system_prompt
+    assert "empty string" not in req.system_prompt
+
+    gemini_schema = _to_gemini_schema(schema)
+    assert gemini_schema["required"] == list(schema.keys())
+    for prop in gemini_schema["properties"].values():
+        assert prop["nullable"] is True

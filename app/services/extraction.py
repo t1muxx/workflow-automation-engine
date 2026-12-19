@@ -25,7 +25,8 @@ def build_request(
         f"{system_prompt}\n\n"
         "Return ONLY a valid JSON object, no explanations, no markdown. "
         f"Keys and types strictly per this schema: {schema_json}. "
-        "Fill every key. If a value is not in the text, return an empty string."
+        "Fill every key. If a value is not in the text, return null "
+        "(for any field type: string, number, integer, boolean)."
     )
     return LLMRequest(
         system_prompt=full_prompt,
