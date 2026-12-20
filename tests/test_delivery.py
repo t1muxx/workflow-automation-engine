@@ -1,6 +1,9 @@
 import json
 
-from app.integrations.webhook import sign
+import httpx
+
+from app.core.url_guard import assert_public_host as real_assert_public_host
+from app.integrations.webhook import WebhookClient, sign
 
 
 async def _ingest(client, auth, content):
@@ -45,3 +48,95 @@ async def test_delivery_failure_then_manual_retry(client, auth, make_workflow, w
     detail = (await client.get(f"/items/{item_id}", headers=auth)).json()
     assert detail["item"]["status"] == "delivered"
     assert len(detail["deliveries"]) == 3  # история попыток не затирается
+
+
+def _allow_test_public_hosts(monkeypatch):
+    async def _fake_assert(url: str) -> None:
+        if url.startswith(("https://script.google.com/", "https://script.googleusercontent.com/")):
+            return
+        await real_assert_public_host(url)
+
+    monkeypatch.setattr("app.integrations.webhook.assert_public_host", _fake_assert)
+
+
+async def test_webhook_follows_302_redirect_with_get(monkeypatch):
+    _allow_test_public_hosts(monkeypatch)
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        if str(request.url) == "https://script.google.com/macros/s/abc/exec":
+            return httpx.Response(302, headers={"Location": "/macros/step2"})
+        if str(request.url) == "https://script.google.com/macros/step2":
+            return httpx.Response(
+                302, headers={"Location": "https://script.googleusercontent.com/macros/echo?k=1"}
+            )
+        return httpx.Response(200, text="ok")
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), follow_redirects=False
+    ) as http:
+        wh = WebhookClient(timeout=5.0, max_attempts=2, backoff_base=0.01, http=http)
+        attempts = await wh.deliver(
+            "https://script.google.com/macros/s/abc/exec",
+            {"item_id": "1"},
+            secret="s3cret",
+            headers={"Idempotency-Key": "1"},
+        )
+
+    assert len(attempts) == 1
+    assert attempts[0].success is True
+    assert attempts[0].http_status == 200
+    assert [r.method for r in seen] == ["POST", "GET", "GET"]
+    for get_req in seen[1:]:
+        assert get_req.content == b""
+        assert "content-type" not in get_req.headers
+        assert "x-webhook-signature" not in get_req.headers
+        assert "x-webhook-timestamp" not in get_req.headers
+        assert "idempotency-key" not in get_req.headers
+
+
+async def test_webhook_blocks_redirect_to_private_address(monkeypatch):
+    _allow_test_public_hosts(monkeypatch)
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(302, headers={"Location": "http://127.0.0.1/internal"})
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), follow_redirects=False
+    ) as http:
+        wh = WebhookClient(timeout=5.0, max_attempts=2, backoff_base=0.01, http=http)
+        attempts = await wh.deliver(
+            "https://script.google.com/macros/s/abc/exec", {"item_id": "1"}
+        )
+
+    assert len(seen) == 1  # на 127.0.0.1 запрос не уходил
+    assert len(attempts) == 1
+    assert attempts[0].success is False
+    assert attempts[0].error is not None and "blocked" in attempts[0].error
+
+
+async def test_webhook_fails_after_more_than_3_redirects(monkeypatch):
+    _allow_test_public_hosts(monkeypatch)
+    seen: list[httpx.Request] = []
+
+    def handler(request: httpx.Request) -> httpx.Response:
+        seen.append(request)
+        return httpx.Response(
+            302, headers={"Location": f"https://script.googleusercontent.com/hop-{len(seen)}"}
+        )
+
+    async with httpx.AsyncClient(
+        transport=httpx.MockTransport(handler), follow_redirects=False
+    ) as http:
+        wh = WebhookClient(timeout=5.0, max_attempts=2, backoff_base=0.01, http=http)
+        attempts = await wh.deliver(
+            "https://script.google.com/macros/s/abc/exec", {"item_id": "1"}
+        )
+
+    assert len(seen) == 4  # 1 POST + 3 GET
+    assert len(attempts) == 1
+    assert attempts[0].success is False
+    assert attempts[0].error == "too many redirects"
