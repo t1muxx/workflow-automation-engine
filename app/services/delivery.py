@@ -45,6 +45,7 @@ class DeliveryService:
                     "workflow": workflow.slug,
                     "source": item.source,
                     "metadata": item.metadata_,
+                    "original_text": item.raw_content,
                     "data": result.extracted_data,
                 }
                 headers = {**workflow.webhook_headers, "Idempotency-Key": str(item_id)}

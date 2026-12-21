@@ -12,7 +12,8 @@ async def _ingest(client, auth, content):
 
 async def test_delivery_success_signed(client, auth, make_workflow, webhook_requests):
     await make_workflow(webhook_url="https://crm.test/hook", webhook_secret="s3cret")
-    r = await _ingest(client, auth, "Заявка от Ивана")
+    raw_text = "Request from Ivan regarding website redesign"
+    r = await _ingest(client, auth, raw_text)
     assert r.status_code == 201
     item_id = r.json()["item"]["id"]
 
@@ -23,6 +24,7 @@ async def test_delivery_success_signed(client, auth, make_workflow, webhook_requ
     assert req.headers["X-Webhook-Signature"] == sign("s3cret", ts, req.content)
     body = json.loads(req.content)
     assert body["workflow"] == "leads-test"
+    assert body["original_text"] == raw_text
     assert set(body["data"]) == {"name", "contact"}
 
     detail = (await client.get(f"/items/{item_id}", headers=auth)).json()
